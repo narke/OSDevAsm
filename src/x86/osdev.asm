@@ -1,4 +1,4 @@
-; Public domain, 2017, 2018, 2020 Konstantin Tcholokachvili
+; Public domain, 2017, 2018, 2020, 2026 Konstantin Tcholokachvili
 
 ;                                           ----------------------------------
 ;                                                          Multiboot constants
@@ -12,6 +12,16 @@ FLAGS       equ MBALIGN | MEMINFO ; this is the Multiboot 'flag' field
 MAGIC       equ 0x1BADB002        ; 'magic number' lets bootloader find the header
 CHECKSUM    equ -(MAGIC + FLAGS)  ; checksum required to prove that we are multiboot
 STACK_SIZE  equ 0x2000            ; stack size is 8 KiB
+
+;                                           ----------------------------------
+;                                                        Misc Kernel Constants
+;=============================================================================
+
+; Programmable Interrupt Register
+PIT_CHANNEL_0        equ 0x40     ; Raise an IRQ periodically
+PIT_CONTROL_REGISTER equ 0x43
+PIT_MAX_FREQUENCY    equ 0x1234DD
+TIMER_INTERRUPT      equ 0x20
 
 ;                                           -----------------------------------
 ;                                                                     MULTIBOOT
@@ -217,6 +227,28 @@ keyboard_handler:
 .no_data:
     iretd
 
+pit_interrupt:
+    mov byte al, 0x65
+    call display_symbol
+
+    ; Send EOI
+    mov al, 0x20
+    out 0x20, al
+
+    iretd
+
+pit_interrupt_setup:
+    mov ecx, pit_interrupt
+    and ecx, 0x0000ffff
+    or  ecx, 0x00080000
+    mov [idt + 32 * 8], ecx
+
+    mov ecx, pit_interrupt
+    and ecx, 0xffff0000
+    or  ecx, 0x00008e00
+    mov [idt + 32 * 8 + 4], ecx
+    ret
+
 keyboard_interrupt_setup:
     mov ecx, keyboard_handler
     and ecx, 0x0000ffff       ; bits 0..15  (offset low)
@@ -267,14 +299,37 @@ pic_setup:
     out 0xa1, al
     ret
 
+pit_generate_frequency:
+    mov al, 0b00110100
+    out PIT_CONTROL_REGISTER, al
+    ret
+
+pit_set_frequency:
+    push eax
+    mov ax, PIT_MAX_FREQUENCY / 1000 ; 1000 Hz
+    out PIT_CHANNEL_0, al
+    mov al, ah
+    out PIT_CHANNEL_0, al
+    pop eax
+    ret
+
+enable_interrupts:
+    ; Enable IRQ1 (keyboard, bit 1) IRQ0 (PIT, bit 0)
+    ; 0xfc = 11111100
+    mov al, 0xfc
+    out 0x21, al
+    ret
+
+
 initialization:
     call pic_setup
     call idt_setup
     call keyboard_interrupt_setup
+    call pit_generate_frequency
+    call pit_set_frequency
+    call pit_interrupt_setup
 
-    ; Enable IRQ1 (keyboard)
-    mov al, 0xfd
-    out 0x21, al
+    call enable_interrupts
 
     sti
 
