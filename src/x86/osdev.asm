@@ -47,6 +47,10 @@ stack:          resb STACK_SIZE ; reserve 8 KiB stack
 multiboot_info: resd 1          ; we will use this in kernel's main
 magic:          resd 1          ; we will use this in kernel's main
 
+alignb 4096			; page_directory must be aligned
+				; reserve uninitialized space
+page_directory:	resb 4096	; 4 KiB
+
 ;-----------------------------------------------------------------------------
 ;                                                                         DATA
 ;=============================================================================
@@ -320,6 +324,32 @@ enable_interrupts:
     out 0x21, al
     ret
 
+paging_setup:
+    ; Clear page directory
+    mov edi, page_directory
+    xor eax, eax
+    mov ecx, 1024
+    rep stosd
+
+    ; PD[0]: identity-map 0..4MiB as one 4MiB page
+    ; Present | R/W | Page Size (PSE)
+    mov dword [page_directory], 0x00000083   ; phys=0, PS=1, RW=1, P=1
+
+    ; Enable PSE (4 MiB pages) in CR4
+    mov eax, cr4
+    or  eax, 0x10            ; CR4.PSE
+    mov cr4, eax
+
+    ; Point CR3 at the page directory (physical address)
+    mov eax, page_directory
+    mov cr3, eax
+
+    ; Enable paging
+    mov eax, cr0
+    or  eax, 0x80000000      ; CR0.PG
+    mov cr0, eax
+    ret
+
 
 initialization:
     call pic_setup
@@ -330,6 +360,7 @@ initialization:
     call pit_interrupt_setup
 
     call enable_interrupts
+    call paging_setup
 
     sti
 
