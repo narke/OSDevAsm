@@ -1,4 +1,4 @@
-; Public domain, 2017, 2018, 2020, 2026 Konstantin Tcholokachvili
+; Public domain, 2017 Konstantin Tcholokachvili
 
 ;                                           ----------------------------------
 ;                                                          Multiboot constants
@@ -11,7 +11,8 @@ MEMINFO     equ 1<<1              ; provide memory map
 FLAGS       equ MBALIGN | MEMINFO ; this is the Multiboot 'flag' field
 MAGIC       equ 0x1BADB002        ; 'magic number' lets bootloader find the header
 CHECKSUM    equ -(MAGIC + FLAGS)  ; checksum required to prove that we are multiboot
-STACK_SIZE  equ 0x2000            ; stack size is 8 KiB
+STACK_SIZE      equ 0x2000        ; stack size is 8 KiBA
+STACK_POOL_N    equ 16
 
 ;                                           ----------------------------------
 ;                                                        Misc Kernel Constants
@@ -22,6 +23,12 @@ PIT_CHANNEL_0        equ 0x40     ; Raise an IRQ periodically
 PIT_CONTROL_REGISTER equ 0x43
 PIT_MAX_FREQUENCY    equ 0x1234DD
 TIMER_INTERRUPT      equ 0x20
+
+TASK_COUNT           equ 8
+TASK_STATE           equ 0	; dword: 0=unused, 1=ready, 2=running
+TASK_ESP             equ 4	; saved kernel ESP
+TASK_STACK_BASE      equ 8
+TASK_SIZE            equ 32	; PCB size
 
 ;                                           -----------------------------------
 ;                                                                     MULTIBOOT
@@ -51,6 +58,12 @@ alignb 4096			; page_directory must be aligned
 				; reserve uninitialized space
 page_directory:	resb 4096	; 4 KiB
 
+alignb 16
+tasks:		resb TASK_SIZE  * TASK_COUNT
+
+alignb 4096
+stack_pool: resb STACK_SIZE * STACK_POOL_N
+
 ;-----------------------------------------------------------------------------
 ;                                                                         DATA
 ;=============================================================================
@@ -60,6 +73,18 @@ global stack_bottom
 stack_bottom:
     dd stack
 stack_top:
+
+stack_free_list:
+    dd 0	; head pointer
+
+current_task:
+    dd 0
+
+task_a_pcb:
+    dd 0
+
+task_b_pcb:
+    dd 0
 
 ; Pointer to the Global Descriptor Table
 align 8
@@ -133,7 +158,7 @@ protected_mode:
     mov fs, cx
     mov gs, cx
     mov ss, cx
-    mov esp, stack_top
+    mov esp, stack + STACK_SIZE
     xor ecx, ecx
 
     call initialization
@@ -196,8 +221,8 @@ update_xy:
 ;     al: character
 display_symbol:
     mov ebx, [VGA_MEMORY]
-    mov byte [ebx], al          ; Display character
-    mov byte [ebx+1], 0x7       ; VGA attributes
+    mov byte [ebx], al		; Display character
+    mov byte [ebx+1], ah	; VGA attributes
     add word [VGA_MEMORY], 2
 
     cmp byte [VGA_COLUMN], 79	; 80 columns (0-79)
@@ -232,13 +257,25 @@ keyboard_handler:
     iretd
 
 pit_interrupt:
-    mov byte al, 0x65
-    call display_symbol
+    pusha
+    mov ebx, [current_task]
+    test ebx, ebx
+    jz .pick
+    mov [ebx + TASK_ESP], esp
+.pick:
+    mov eax, [task_a_pcb]
+    cmp eax, [current_task]
+    jne .use_a
+    mov eax, [task_b_pcb]
+.use_a:
+    mov [current_task], eax
+    mov esp, [eax + TASK_ESP]
 
     ; Send EOI
     mov al, 0x20
     out 0x20, al
 
+    popa
     iretd
 
 pit_interrupt_setup:
@@ -310,7 +347,7 @@ pit_generate_frequency:
 
 pit_set_frequency:
     push eax
-    mov ax, PIT_MAX_FREQUENCY / 1000 ; 1000 Hz
+    mov ax, PIT_MAX_FREQUENCY / 100 ; 100 Hz
     out PIT_CHANNEL_0, al
     mov al, ah
     out PIT_CHANNEL_0, al
@@ -350,6 +387,152 @@ paging_setup:
     mov cr0, eax
     ret
 
+stack_pool_init:
+    mov eax, stack_pool
+    mov ecx, STACK_POOL_N
+    mov dword [stack_free_list], eax
+.link:
+    dec ecx
+    jz .last
+    mov edx, eax
+    add edx, STACK_SIZE
+    mov [eax], edx	; block->next = next block
+    mov eax, edx
+    jmp .link
+.last:
+    mov dword [eax], 0	; last->next = NULL
+    ret
+
+; out: eax = stack base, or 0
+stack_alloc:
+    mov eax, [stack_free_list]
+    test eax, eax
+    jz .oom
+    mov edx, [eax]	; next
+    mov [stack_free_list], edx
+    ret
+.oom:
+    xor eax, eax
+    ret
+
+; in: eax: stack base from stack_alloc
+stack_free:
+    mov edx, [stack_free_list]
+    mov [eax], edx	; block->next = head
+    mov [stack_free_list], eax
+    ret
+
+; out: eax = task index, or -1
+task_alloc_slot:
+    xor eax, eax
+    xor ecx, ecx
+.find:
+    cmp ecx, TASK_COUNT
+    jge .none
+    mov eax, ecx
+    imul eax, TASK_SIZE
+    add eax, tasks
+    cmp dword [eax + TASK_STATE], 0
+    je .found
+    inc ecx
+    jmp .find
+.none:
+    mov eax, -1
+    ret
+.found:
+    mov eax, ecx
+    ret
+
+; in: eax = task index
+task_free:
+    imul eax, TASK_SIZE
+    add eax, tasks
+    mov dword [eax + TASK_STATE], 0
+    ret
+
+; in:  esi = entry EIP
+; out: eax = task index, or -1
+task_create:
+    call task_alloc_slot
+    cmp eax, -1
+    je .fail
+    push eax
+
+    call stack_alloc
+    test eax, eax
+    jz .fail_stack
+
+    mov ebx, [esp]
+    imul ebx, TASK_SIZE
+    add ebx, tasks
+
+    mov dword [ebx + TASK_STATE], 1
+    mov [ebx + TASK_STACK_BASE], eax
+
+    mov edi, eax
+    add edi, STACK_SIZE
+
+    ; Interrupt frame for popa + iretd (preemptive)
+    sub edi, 4
+    mov dword [edi], 0x202      ; EFLAGS (IF=1)
+    sub edi, 4
+    mov dword [edi], 0x08       ; CS
+    sub edi, 4
+    mov dword [edi], esi        ; EIP
+
+    ; Fake pusha image (8 dwords)
+    sub edi, 4
+    mov dword [edi], 0          ; EDI
+    sub edi, 4
+    mov dword [edi], 0          ; ESI
+    sub edi, 4
+    mov dword [edi], 0          ; EBP
+    sub edi, 4
+    mov dword [edi], 0          ; ESP (dummy)
+    sub edi, 4
+    mov dword [edi], 0          ; EBX
+    sub edi, 4
+    mov dword [edi], 0          ; EDX
+    sub edi, 4
+    mov dword [edi], 0          ; ECX
+    sub edi, 4
+    mov dword [edi], 0          ; EAX
+
+    mov [ebx + TASK_ESP], edi
+
+    pop eax
+    ret
+.fail_stack:
+    pop eax
+    call task_free
+    mov eax, -1
+.fail:
+    ret
+
+task_a:
+    mov al, 'A'
+    mov ah, 0x0C
+    call display_symbol
+    jmp task_a
+
+task_b:
+    mov al, 'B'
+    mov ah, 0x0A
+    call display_symbol
+    jmp task_b
+
+; in: eax = task index
+task_destroy:
+    imul eax, TASK_SIZE
+    add eax, tasks
+
+    push eax
+    mov eax, [eax + TASK_STACK_BASE]
+    call stack_free
+    pop eax
+
+    mov dword [eax + TASK_STATE], 0
+    ret
 
 initialization:
     call pic_setup
@@ -361,9 +544,34 @@ initialization:
 
     call enable_interrupts
     call paging_setup
+    call stack_pool_init
 
-    sti
+    mov esi, task_a
+    call task_create
+    cmp eax, -1
+    je .fail
+    imul eax, TASK_SIZE
+    add eax, tasks
+    mov [task_a_pcb], eax
 
-loop:
+    mov esi, task_b
+    call task_create
+    cmp eax, -1
+    je .fail
+    imul eax, TASK_SIZE
+    add eax, tasks
+    mov [task_b_pcb], eax
+
+    ; First dispatch into task A (IF enabled via EFLAGS on iretd)
+    mov eax, [task_a_pcb]
+    mov [current_task], eax
+    mov esp, [eax + TASK_ESP]
+    popa
+    iretd
+
+.hang:
     hlt
-    jmp loop
+    jmp .hang
+
+.fail:
+    jmp .hang
