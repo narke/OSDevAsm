@@ -14,7 +14,7 @@ cdrom:
 	grub-mkrescue -o $(MULTIBOOT_IMAGE) iso/
 
 run:
-	qemu-system-i386 -m 2 -cdrom $(MULTIBOOT_IMAGE)
+	qemu-system-i386 -m 8 -cdrom $(MULTIBOOT_IMAGE)
 
 clean:
 	$(RM) $(OBJECT) iso/boot/$(BOOTABLE_NAME) $(MULTIBOOT_IMAGE)
