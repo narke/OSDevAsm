@@ -450,19 +450,17 @@ task_free:
     mov dword [eax + TASK_STATE], 0
     ret
 
-; in:  esi = entry EIP
-; out: eax = task index, or -1
-task_create:
-    call task_alloc_slot
-    cmp eax, -1
-    je .fail
+; in:  eax = task index, esi = entry EIP
+; out: eax = 0, or -1
+task_init:
     push eax
+    push esi
 
     call stack_alloc
     test eax, eax
-    jz .fail_stack
+    jz .oom
 
-    mov ebx, [esp]
+    mov ebx, [esp + 4]
     imul ebx, TASK_SIZE
     add ebx, tasks
 
@@ -478,7 +476,8 @@ task_create:
     sub edi, 4
     mov dword [edi], 0x08       ; CS
     sub edi, 4
-    mov dword [edi], esi        ; EIP
+    mov edx, [esp]
+    mov dword [edi], edx        ; EIP
 
     ; Fake pusha image (8 dwords)
     sub edi, 4
@@ -500,9 +499,29 @@ task_create:
 
     mov [ebx + TASK_ESP], edi
 
+    pop esi
+    pop eax
+    xor eax, eax
+    ret
+.oom:
+    pop esi
+    pop eax
+    mov eax, -1
+    ret
+
+; in:  esi = entry EIP
+; out: eax = task index, or -1
+task_create:
+    call task_alloc_slot
+    cmp eax, -1
+    je .fail
+    push eax
+    call task_init
+    cmp eax, -1
+    je .fail_init
     pop eax
     ret
-.fail_stack:
+.fail_init:
     pop eax
     call task_free
     mov eax, -1
@@ -534,17 +553,16 @@ task_destroy:
     mov dword [eax + TASK_STATE], 0
     ret
 
-initialization:
-    call pic_setup
-    call idt_setup
-    call keyboard_interrupt_setup
-    call pit_generate_frequency
-    call pit_set_frequency
-    call pit_interrupt_setup
+; out: eax = 0, or -1
+init_tasks:
+    mov edi, tasks
+    xor eax, eax
+    mov ecx, (TASK_SIZE * TASK_COUNT) / 4
+    rep stosd
 
-    call enable_interrupts
-    call paging_setup
-    call stack_pool_init
+    mov dword [current_task], 0
+    mov dword [task_a_pcb], 0
+    mov dword [task_b_pcb], 0
 
     mov esi, task_a
     call task_create
@@ -561,6 +579,27 @@ initialization:
     imul eax, TASK_SIZE
     add eax, tasks
     mov [task_b_pcb], eax
+
+    xor eax, eax
+    ret
+.fail:
+    mov eax, -1
+    ret
+
+initialization:
+    call pic_setup
+    call idt_setup
+    call keyboard_interrupt_setup
+    call pit_generate_frequency
+    call pit_set_frequency
+    call pit_interrupt_setup
+
+    call enable_interrupts
+    call paging_setup
+    call stack_pool_init
+    call init_tasks
+    cmp eax, -1
+    je .fail
 
     ; First dispatch into task A (IF enabled via EFLAGS on iretd)
     mov eax, [task_a_pcb]
