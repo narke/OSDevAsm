@@ -111,6 +111,10 @@ idt:
 
 idt_end:
 
+; lock word: 0 = free, 1 = held
+stack_lock:
+    dd 0
+
 VGA_MEMORY: dd 0xb8000
 VGA_COLUMN: db 0
 VGA_ROW:    db 0
@@ -584,6 +588,47 @@ init_tasks:
     ret
 .fail:
     mov eax, -1
+    ret
+
+; in: ebx = address of lock dword
+spin_lock:
+.retry:
+    mov eax, 1
+    xchg eax, [ebx]     ; atomic: eax gets old value, lock becomes 1
+    test eax, eax
+    jz .got             ; old value was 0: we own it
+.spin:
+    pause               ; hint: this is a spin-wait
+    cmp dword [ebx], 0
+    jne .spin           ; wait until it looks free, then try again
+    jmp .retry
+.got:
+    ret
+
+; in: ebx = address of lock dword
+spin_unlock:
+    mov dword [ebx], 0  ; release; x86 stores are ordered enough here
+    ret
+
+; in:  ebx = lock address
+; out: eax = saved EFLAGS (pass this back to spin_unlock_irq)
+spin_lock_irq:
+    pushf
+    pop eax
+    cli
+    push eax
+    call spin_lock
+    pop eax
+    ret
+
+; in: ebx = lock address
+;     eax = EFLAGS from spin_lock_irq
+spin_unlock_irq:
+    push eax
+    call spin_unlock
+    pop eax
+    push eax
+    popf
     ret
 
 initialization:
