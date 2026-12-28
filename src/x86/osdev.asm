@@ -19,7 +19,7 @@ STACK_POOL_N    equ 16
 ;=============================================================================
 
 ; Programmable Interrupt Register
-PIT_CHANNEL_0        equ 0x40     ; Raise an IRQ periodically
+PIT_CHANNEL_0        equ 0x40	; Raise an IRQ periodically
 PIT_CONTROL_REGISTER equ 0x43
 PIT_MAX_FREQUENCY    equ 0x1234DD
 TIMER_INTERRUPT      equ 0x20
@@ -299,11 +299,11 @@ keyboard_interrupt_setup:
     mov ecx, keyboard_handler
     and ecx, 0xffff0000       ; bits 48..63 (offset high)
     or  ecx, 0x00008e00       ; bits 32..39 (unused)      <- 00000000
-                              ; bits 40..43 (gate type)   <- 1110
-                              ; bits 44 (storage segment) <- 0
-                              ; bits 45, 46 (dpl)         <- 00
-                              ; bits 47 (present)         <- 1
-                              ; Result: 0b1000111000000000 = 0x8e00
+			      ; bits 40..43 (gate type)   <- 1110
+			      ; bits 44 (storage segment) <- 0
+			      ; bits 45, 46 (dpl)         <- 00
+			      ; bits 47 (present)         <- 1
+			      ; Result: 0b1000111000000000 = 0x8e00
 
     mov [idt + 33 * 8 + 4], ecx ; Set high32 into IDT array
     ret
@@ -374,7 +374,7 @@ paging_setup:
 
     ; Enable PSE (4 MiB pages) in CR4
     mov eax, cr4
-    or  eax, 0x10            ; CR4.PSE
+    or  eax, 0x10		; CR4.PSE
     mov cr4, eax
 
     ; Point CR3 at the page directory (physical address)
@@ -383,7 +383,7 @@ paging_setup:
 
     ; Enable paging
     mov eax, cr0
-    or  eax, 0x80000000      ; CR0.PG
+    or  eax, 0x80000000		; CR0.PG
     mov cr0, eax
     ret
 
@@ -396,11 +396,11 @@ stack_pool_init:
     jz .last
     mov edx, eax
     add edx, STACK_SIZE
-    mov [eax], edx	; block->next = next block
+    mov [eax], edx		; block->next = next block
     mov eax, edx
     jmp .link
 .last:
-    mov dword [eax], 0	; last->next = NULL
+    mov dword [eax], 0		; last->next = NULL
     ret
 
 ; out: eax = stack base, or 0
@@ -408,7 +408,7 @@ stack_alloc:
     mov eax, [stack_free_list]
     test eax, eax
     jz .oom
-    mov edx, [eax]	; next
+    mov edx, [eax]		; next
     mov [stack_free_list], edx
     ret
 .oom:
@@ -418,7 +418,7 @@ stack_alloc:
 ; in: eax: stack base from stack_alloc
 stack_free:
     mov edx, [stack_free_list]
-    mov [eax], edx	; block->next = head
+    mov [eax], edx		; block->next = head
     mov [stack_free_list], eax
     ret
 
