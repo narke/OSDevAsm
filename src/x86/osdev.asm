@@ -25,9 +25,14 @@ PIT_MAX_FREQUENCY    equ 0x1234DD
 TIMER_INTERRUPT      equ 0x20
 
 TASK_COUNT           equ 8
-TASK_STATE           equ 0	; dword: 0=unused, 1=ready, 2=running
+TASK_UNUSED          equ 0
+TASK_READY           equ 1
+TASK_RUNNING         equ 2
+TASK_BLOCKED         equ 3
+TASK_STATE           equ 0	; dword: 0=unused, 1=ready, 2=running, 3=blocked
 TASK_ESP             equ 4	; saved kernel ESP
 TASK_STACK_BASE      equ 8
+TASK_WQ_NEXT         equ 12	; next waiter PCB, or 0
 TASK_SIZE            equ 32	; PCB size
 
 ;                                           -----------------------------------
@@ -85,6 +90,9 @@ task_a_pcb:
 
 task_b_pcb:
     dd 0
+
+keyboard_wait_queue:
+    dd 0	; waitqueue head PCB pointer
 
 ; Pointer to the Global Descriptor Table
 align 8
@@ -257,6 +265,8 @@ keyboard_handler:
 
     mov byte al, [keymap + eax] ; keymap -> character
     call display_symbol
+    mov esi, keyboard_wait_queue
+    call wait_queue_wake
 .no_data:
     iretd
 
@@ -266,15 +276,46 @@ pit_interrupt:
     test ebx, ebx
     jz .pick
     mov [ebx + TASK_ESP], esp
+    cmp dword [ebx + TASK_STATE], TASK_BLOCKED
+    je .pick
+    mov dword [ebx + TASK_STATE], TASK_READY
 .pick:
-    mov eax, [task_a_pcb]
-    cmp eax, [current_task]
-    jne .use_a
-    mov eax, [task_b_pcb]
-.use_a:
+    ; Round-robin from the slot after current; skip unused/blocked.
+    xor ecx, ecx
+    test ebx, ebx
+    jz .scan_init
+    mov ecx, ebx
+    sub ecx, tasks
+    shr ecx, 5                  ; TASK_SIZE == 32
+.scan_init:
+    mov edx, TASK_COUNT
+.scan:
+    inc ecx
+    cmp ecx, TASK_COUNT
+    jl .nowrap
+    xor ecx, ecx
+.nowrap:
+    mov eax, ecx
+    imul eax, TASK_SIZE
+    add eax, tasks
+    cmp dword [eax + TASK_STATE], TASK_READY
+    je .found
+    cmp dword [eax + TASK_STATE], TASK_RUNNING
+    je .found
+    dec edx
+    jnz .scan
+    ; No runnable task: stay on current (blocked hlt loop continues).
+    mov eax, [current_task]
+    test eax, eax
+    jz .eoi
+    jmp .resume
+.found:
     mov [current_task], eax
+    mov dword [eax + TASK_STATE], TASK_RUNNING
+.resume:
     mov esp, [eax + TASK_ESP]
 
+.eoi:
     ; Send EOI
     mov al, 0x20
     out 0x20, al
@@ -468,7 +509,8 @@ task_init:
     imul ebx, TASK_SIZE
     add ebx, tasks
 
-    mov dword [ebx + TASK_STATE], 1
+    mov dword [ebx + TASK_STATE], TASK_READY
+    mov dword [ebx + TASK_WQ_NEXT], 0
     mov [ebx + TASK_STACK_BASE], eax
 
     mov edi, eax
@@ -533,6 +575,8 @@ task_create:
     ret
 
 task_a:
+    mov esi, keyboard_wait_queue
+    call wait_queue_sleep
     mov al, 'A'
     mov ah, 0x0C
     call display_symbol
@@ -588,6 +632,47 @@ init_tasks:
     ret
 .fail:
     mov eax, -1
+    ret
+
+; in: esi = waitqueue address
+wait_queue_sleep:
+    push ebx
+    pushf
+    cli
+    mov ebx, [current_task]
+    mov dword [ebx + TASK_STATE], TASK_BLOCKED
+    mov eax, [esi]                  ; old head
+    mov [ebx + TASK_WQ_NEXT], eax
+    mov [esi], ebx                  ; new head
+    popf                            ; sleep with IRQs enabled
+.wait:
+    hlt
+    cmp dword [ebx + TASK_STATE], TASK_BLOCKED
+    je .wait
+    pop ebx
+    ret
+
+; in: esi = waitqueue address
+; wakes every waiter
+wait_queue_wake:
+    push ebx
+    push edx
+    pushf
+    cli
+    mov ebx, [esi]
+    mov dword [esi], 0
+.loop:
+    test ebx, ebx
+    jz .done
+    mov edx, [ebx + TASK_WQ_NEXT]
+    mov dword [ebx + TASK_WQ_NEXT], 0
+    mov dword [ebx + TASK_STATE], TASK_READY
+    mov ebx, edx
+    jmp .loop
+.done:
+    popf
+    pop edx
+    pop ebx
     ret
 
 ; in: ebx = address of lock dword
