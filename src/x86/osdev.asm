@@ -32,8 +32,11 @@ TASK_BLOCKED         equ 3
 TASK_STATE           equ 0	; dword: 0=unused, 1=ready, 2=running, 3=blocked
 TASK_ESP             equ 4	; saved kernel ESP
 TASK_STACK_BASE      equ 8
-TASK_WQ_NEXT         equ 12	; next waiter PCB, or 0
+TASK_WAITQUEUE_NEXT_NEXT         equ 12	; next waiter PCB, or 0
 TASK_SIZE            equ 32	; PCB size
+
+MUTEX_LOCKED         equ 0	; 0 = free, 1 = held
+MUTEX_WAITQUEUE      equ 4	; waitqueue head PCB, or 0
 
 ;                                           -----------------------------------
 ;                                                                     MULTIBOOT
@@ -122,6 +125,16 @@ idt_end:
 ; lock word: 0 = free, 1 = held
 stack_lock:
     dd 0
+
+vga_lock:
+    dd 0
+
+task_lock:
+    dd 0
+
+console_mutex:
+    dd 0	; MUTEX_LOCKED
+    dd 0	; MUTEX_WAITQUEUE
 
 VGA_MEMORY: dd 0xb8000
 VGA_COLUMN: db 0
@@ -232,20 +245,38 @@ update_xy:
 ; Args:
 ;     al: character
 display_symbol:
+    push eax
+    push ebx
+    push ecx
+
+    mov ebx, vga_lock
+    call spin_lock_irq
+    mov ecx, eax		; saved EFLAGS
+
+    mov eax, [esp + 8]		; restore character / attribute
     mov ebx, [VGA_MEMORY]
     mov byte [ebx], al		; Display character
     mov byte [ebx+1], ah	; VGA attributes
     add word [VGA_MEMORY], 2
 
     cmp byte [VGA_COLUMN], 79	; 80 columns (0-79)
-    je update_xy
-
+    je .wrap
     inc byte [VGA_COLUMN]
-
+    jmp .cursor
+.wrap:
+    call update_xy
+.cursor:
     mov byte bl, [VGA_ROW]
     mov byte bh, [VGA_COLUMN]
     call set_cursor
 
+    mov eax, ecx
+    mov ebx, vga_lock
+    call spin_unlock_irq
+
+    pop ecx
+    pop ebx
+    pop eax
     ret
 
 keyboard_handler:
@@ -272,6 +303,9 @@ keyboard_handler:
 
 pit_interrupt:
     pusha
+    mov ebx, task_lock
+    call spin_lock              ; IF already clear in the ISR
+
     mov ebx, [current_task]
     test ebx, ebx
     jz .pick
@@ -307,13 +341,21 @@ pit_interrupt:
     ; No runnable task: stay on current (blocked hlt loop continues).
     mov eax, [current_task]
     test eax, eax
-    jz .eoi
+    jz .unlock
     jmp .resume
 .found:
     mov [current_task], eax
     mov dword [eax + TASK_STATE], TASK_RUNNING
 .resume:
+    push eax
+    mov ebx, task_lock
+    call spin_unlock
+    pop eax
     mov esp, [eax + TASK_ESP]
+    jmp .eoi
+.unlock:
+    mov ebx, task_lock
+    call spin_unlock
 
 .eoi:
     ; Send EOI
@@ -450,26 +492,70 @@ stack_pool_init:
 
 ; out: eax = stack base, or 0
 stack_alloc:
+    push ebx
+    push ecx
+    push edx
+
+    mov ebx, stack_lock
+    call spin_lock_irq
+    mov ecx, eax		; saved EFLAGS
+
     mov eax, [stack_free_list]
     test eax, eax
     jz .oom
     mov edx, [eax]		; next
     mov [stack_free_list], edx
-    ret
+    jmp .unlock
 .oom:
     xor eax, eax
+.unlock:
+    mov edx, eax		; keep result
+    mov eax, ecx
+    mov ebx, stack_lock
+    call spin_unlock_irq
+    mov eax, edx
+
+    pop edx
+    pop ecx
+    pop ebx
     ret
 
 ; in: eax: stack base from stack_alloc
 stack_free:
+    push eax
+    push ebx
+    push ecx
+    push edx
+
+    mov ebx, stack_lock
+    call spin_lock_irq
+    mov ecx, eax		; saved EFLAGS
+
+    mov eax, [esp + 12]		; stack base
     mov edx, [stack_free_list]
     mov [eax], edx		; block->next = head
     mov [stack_free_list], eax
+
+    mov eax, ecx
+    mov ebx, stack_lock
+    call spin_unlock_irq
+
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
     ret
 
 ; out: eax = task index, or -1
 task_alloc_slot:
-    xor eax, eax
+    push ebx
+    push ecx
+    push edx
+
+    mov ebx, task_lock
+    call spin_lock_irq
+    mov edx, eax		; saved EFLAGS
+
     xor ecx, ecx
 .find:
     cmp ecx, TASK_COUNT
@@ -482,17 +568,44 @@ task_alloc_slot:
     inc ecx
     jmp .find
 .none:
-    mov eax, -1
-    ret
+    mov ecx, -1
+    jmp .unlock
 .found:
+    ; Reserve the slot so a concurrent alloc cannot take it.
+    mov dword [eax + TASK_STATE], TASK_BLOCKED
+.unlock:
+    mov eax, edx
+    mov ebx, task_lock
+    call spin_unlock_irq
     mov eax, ecx
+
+    pop edx
+    pop ecx
+    pop ebx
     ret
 
 ; in: eax = task index
 task_free:
+    push eax
+    push ebx
+    push ecx
+
+    mov ebx, task_lock
+    call spin_lock_irq
+    mov ecx, eax		; saved EFLAGS
+
+    mov eax, [esp + 8]
     imul eax, TASK_SIZE
     add eax, tasks
     mov dword [eax + TASK_STATE], 0
+
+    mov eax, ecx
+    mov ebx, task_lock
+    call spin_unlock_irq
+
+    pop ecx
+    pop ebx
+    pop eax
     ret
 
 ; in:  eax = task index, esi = entry EIP
@@ -500,17 +613,23 @@ task_free:
 task_init:
     push eax
     push esi
+    push ebx
+    push ecx
 
-    call stack_alloc
+    mov ebx, task_lock
+    call spin_lock_irq
+    mov ecx, eax		; saved EFLAGS
+
+    call stack_alloc		; task_lock then stack_lock
     test eax, eax
     jz .oom
 
-    mov ebx, [esp + 4]
+    mov ebx, [esp + 12]
     imul ebx, TASK_SIZE
     add ebx, tasks
 
     mov dword [ebx + TASK_STATE], TASK_READY
-    mov dword [ebx + TASK_WQ_NEXT], 0
+    mov dword [ebx + TASK_WAITQUEUE_NEXT_NEXT], 0
     mov [ebx + TASK_STACK_BASE], eax
 
     mov edi, eax
@@ -522,7 +641,7 @@ task_init:
     sub edi, 4
     mov dword [edi], 0x08       ; CS
     sub edi, 4
-    mov edx, [esp]
+    mov edx, [esp + 8]
     mov dword [edi], edx        ; EIP
 
     ; Fake pusha image (8 dwords)
@@ -545,11 +664,23 @@ task_init:
 
     mov [ebx + TASK_ESP], edi
 
+    mov eax, ecx
+    mov ebx, task_lock
+    call spin_unlock_irq
+
+    pop ecx
+    pop ebx
     pop esi
     pop eax
     xor eax, eax
     ret
 .oom:
+    mov eax, ecx
+    mov ebx, task_lock
+    call spin_unlock_irq
+
+    pop ecx
+    pop ebx
     pop esi
     pop eax
     mov eax, -1
@@ -577,28 +708,53 @@ task_create:
 task_a:
     mov esi, keyboard_wait_queue
     call wait_queue_sleep
+    mov ebx, console_mutex
+    call mutex_lock
     mov al, 'A'
     mov ah, 0x0C
     call display_symbol
+    mov ebx, console_mutex
+    call mutex_unlock
     jmp task_a
 
 task_b:
+    mov ebx, console_mutex
+    call mutex_lock
     mov al, 'B'
     mov ah, 0x0A
     call display_symbol
+    mov ebx, console_mutex
+    call mutex_unlock
     jmp task_b
 
 ; in: eax = task index
 task_destroy:
+    push eax
+    push ebx
+    push ecx
+
+    mov ebx, task_lock
+    call spin_lock_irq
+    mov ecx, eax		; saved EFLAGS
+
+    mov eax, [esp + 8]
     imul eax, TASK_SIZE
     add eax, tasks
 
     push eax
     mov eax, [eax + TASK_STACK_BASE]
-    call stack_free
+    call stack_free		; task_lock then stack_lock
     pop eax
 
     mov dword [eax + TASK_STATE], 0
+
+    mov eax, ecx
+    mov ebx, task_lock
+    call spin_unlock_irq
+
+    pop ecx
+    pop ebx
+    pop eax
     ret
 
 ; out: eax = 0, or -1
@@ -642,7 +798,7 @@ wait_queue_sleep:
     mov ebx, [current_task]
     mov dword [ebx + TASK_STATE], TASK_BLOCKED
     mov eax, [esi]                  ; old head
-    mov [ebx + TASK_WQ_NEXT], eax
+    mov [ebx + TASK_WAITQUEUE_NEXT_NEXT], eax
     mov [esi], ebx                  ; new head
     popf                            ; sleep with IRQs enabled
 .wait:
@@ -664,14 +820,32 @@ wait_queue_wake:
 .loop:
     test ebx, ebx
     jz .done
-    mov edx, [ebx + TASK_WQ_NEXT]
-    mov dword [ebx + TASK_WQ_NEXT], 0
+    mov edx, [ebx + TASK_WAITQUEUE_NEXT_NEXT]
+    mov dword [ebx + TASK_WAITQUEUE_NEXT_NEXT], 0
     mov dword [ebx + TASK_STATE], TASK_READY
     mov ebx, edx
     jmp .loop
 .done:
     popf
     pop edx
+    pop ebx
+    ret
+
+; in: esi = waitqueue address
+; wakes one waiter
+wait_queue_wake_one:
+    push ebx
+    pushf
+    cli
+    mov ebx, [esi]
+    test ebx, ebx
+    jz .done
+    mov eax, [ebx + TASK_WAITQUEUE_NEXT_NEXT]
+    mov [esi], eax
+    mov dword [ebx + TASK_WAITQUEUE_NEXT_NEXT], 0
+    mov dword [ebx + TASK_STATE], TASK_READY
+.done:
+    popf
     pop ebx
     ret
 
@@ -714,6 +888,57 @@ spin_unlock_irq:
     pop eax
     push eax
     popf
+    ret
+
+; in: ebx = mutex address
+mutex_lock:
+    push ebx
+    push edx
+    pushf
+    cli
+
+.retry:
+    mov eax, 1
+    xchg eax, [ebx + MUTEX_LOCKED]
+    test eax, eax
+    jz .got
+
+    ; Held: enqueue current task and sleep. IRQs stay off until blocked.
+    mov edx, [current_task]
+    mov dword [edx + TASK_STATE], TASK_BLOCKED
+    mov eax, [ebx + MUTEX_WAITQUEUE]
+    mov [edx + TASK_WAITQUEUE_NEXT_NEXT], eax
+    mov [ebx + MUTEX_WAITQUEUE], edx
+
+    sti
+.wait:
+    hlt
+    cmp dword [edx + TASK_STATE], TASK_BLOCKED
+    je .wait
+
+    cli
+    jmp .retry
+
+.got:
+    popf
+    pop edx
+    pop ebx
+    ret
+
+; in: ebx = mutex address
+mutex_unlock:
+    push ebx
+    push esi
+    pushf
+    cli
+
+    mov dword [ebx + MUTEX_LOCKED], 0
+    lea esi, [ebx + MUTEX_WAITQUEUE]
+    call wait_queue_wake_one
+
+    popf
+    pop esi
+    pop ebx
     ret
 
 initialization:
